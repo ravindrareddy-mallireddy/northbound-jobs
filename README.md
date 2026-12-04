@@ -92,6 +92,7 @@ There are no automated tests yet (see the roadmap).
 
 - `frontend/vercel.json` is set up to host the frontend on Vercel. It rewrites `/api/*` to a temporary `trycloudflare.com` tunnel, so the backend was a local process exposed through a Cloudflare quick tunnel.
 - Quick tunnel addresses change every time the tunnel restarts, so the hosted frontend only works while that tunnel is running.
+- The PostgreSQL 16 database runs in a Docker container (`northbound-pg`) on a self-managed Ubuntu VPS, bound to localhost only (checked on the server, 4 December 2026).
 - There is no CI workflow and no permanent backend host.
 
 ## Limitations and roadmap
