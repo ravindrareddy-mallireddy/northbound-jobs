@@ -137,95 +137,16 @@ def upsert(source: str, ext_id: str, job: dict) -> bool:
 
 
 GRACE_DAYS = 7
-URL_CHECK_CAP = 120  # per source per refresh
-URL_RECHECK_DAYS = 3  # a listing page is checked at most once in this window
 
-
-# A page can answer 200 while saying the posting is gone.
-GONE_MARKERS = (
-    "this job posting has been removed",
-    "this job is no longer available",
-    "job no longer available",
-    "this job has expired",
-    "job posting expired",
-    "position has been filled",
-    "no longer accepting applications",
-    "job not found",
-)
-
-
-def _url_state(url: str):
-    """Check the listing's own page.
-    'gone'    the site says so: 404/410, or a 200 page carrying a removed notice
-    'alive'   a real posting page
-    'unknown' rate limited, blocked or unreachable: never removes the listing
-    """
-    if not url:
-        return "unknown"
-    import urllib.error
-    import urllib.request
-
-    for method in ("HEAD", "GET"):
-        try:
-            req = urllib.request.Request(
-                url, method=method,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; Northbound/1.0)"},
-            )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                if r.status >= 400:
-                    return "unknown"
-                if method == "HEAD":
-                    return "alive"
-                body = r.read(60000).decode("utf-8", "replace").lower()
-                return "gone" if any(m in body for m in GONE_MARKERS) else "alive"
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 410):
-                return "gone"
-            if e.code in (403, 405, 429):
-                continue
-            return "unknown"
-        except Exception:
-            continue
-    return "unknown"
+# Policy (set by the person, 2026-12-05): a listing is verified by opening its
+# page in the browser and reading the tab, never by automated page requests.
+# Automatic expiry is therefore off; the refresh only fetches the feeds.
 
 
 def expire_missing(source: str, live_ids: list[str]):
-    """A listing is removed only when it has been off its feed for GRACE_DAYS
-    AND its own page confirms it is gone (404/410). Unverifiable ones stay."""
-    if not live_ids:
-        return 0
-    con = _connect()
-    marks = ",".join("%s" for _ in live_ids)
-    cutoff = int(time.time()) - GRACE_DAYS * 86400
-    recheck = int(time.time()) - URL_RECHECK_DAYS * 86400
-    candidates = con.execute(
-        f"SELECT id, url FROM jobs WHERE source=%s AND active=TRUE"
-        f" AND last_seen < %s AND last_checked < %s AND ext_id NOT IN ({marks})"
-        f" ORDER BY last_checked ASC LIMIT {URL_CHECK_CAP}",
-        [source, cutoff, recheck, *live_ids],
-    ).fetchall()
-    con.close()
-
-    if not candidates:
-        return 0
-
-    import concurrent.futures
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        states = list(ex.map(lambda r: _url_state(r["url"]), candidates))
-
-    expired = 0
-    now = int(time.time())
-    for row, state in zip(candidates, states):
-        c = _connect()
-        if state == "gone":
-            c.execute("UPDATE jobs SET active=FALSE, last_checked=%s WHERE id=%s", (now, row["id"]))
-            expired += 1
-        else:
-            c.execute("UPDATE jobs SET last_checked=%s WHERE id=%s", (now, row["id"]))
-        c.commit()
-        c.close()
-    return expired
+    """No automatic removals. Dead listings are removed only after a person or
+    bot has opened the link in the browser and seen it is gone."""
+    return 0
 
 
 def query(q: str, job_type: str, work: str, dept: str, country: str = "", level: str = "",
