@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   level TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '[]',
   url TEXT NOT NULL DEFAULT '',
+  last_checked BIGINT NOT NULL DEFAULT 0,
   first_seen BIGINT NOT NULL,
   last_seen BIGINT NOT NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -75,6 +76,7 @@ def init():
     con.execute(SCHEMA)
     con.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT ''")
     con.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS level TEXT NOT NULL DEFAULT ''")
+    con.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_checked BIGINT NOT NULL DEFAULT 0")
     if con.execute("SELECT COUNT(*) AS total FROM jobs").fetchone()["total"] == 0:
         now = int(time.time())
         for job in _sample_jobs():
@@ -135,7 +137,8 @@ def upsert(source: str, ext_id: str, job: dict) -> bool:
 
 
 GRACE_DAYS = 7
-URL_CHECK_CAP = 250  # per source per refresh, so a refresh stays quick
+URL_CHECK_CAP = 120  # per source per refresh
+URL_RECHECK_DAYS = 3  # a listing page is checked at most once in this window
 
 
 # A page can answer 200 while saying the posting is gone.
@@ -194,10 +197,12 @@ def expire_missing(source: str, live_ids: list[str]):
     con = _connect()
     marks = ",".join("%s" for _ in live_ids)
     cutoff = int(time.time()) - GRACE_DAYS * 86400
+    recheck = int(time.time()) - URL_RECHECK_DAYS * 86400
     candidates = con.execute(
         f"SELECT id, url FROM jobs WHERE source=%s AND active=TRUE"
-        f" AND last_seen < %s AND ext_id NOT IN ({marks}) LIMIT {URL_CHECK_CAP}",
-        [source, cutoff, *live_ids],
+        f" AND last_seen < %s AND last_checked < %s AND ext_id NOT IN ({marks})"
+        f" ORDER BY last_checked ASC LIMIT {URL_CHECK_CAP}",
+        [source, cutoff, recheck, *live_ids],
     ).fetchall()
     con.close()
 
@@ -206,18 +211,20 @@ def expire_missing(source: str, live_ids: list[str]):
 
     import concurrent.futures
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         states = list(ex.map(lambda r: _url_state(r["url"]), candidates))
 
     expired = 0
+    now = int(time.time())
     for row, state in zip(candidates, states):
-        if state != "gone":
-            continue
         c = _connect()
-        c.execute("UPDATE jobs SET active=FALSE WHERE id=%s", (row["id"],))
+        if state == "gone":
+            c.execute("UPDATE jobs SET active=FALSE, last_checked=%s WHERE id=%s", (now, row["id"]))
+            expired += 1
+        else:
+            c.execute("UPDATE jobs SET last_checked=%s WHERE id=%s", (now, row["id"]))
         c.commit()
         c.close()
-        expired += 1
     return expired
 
 
