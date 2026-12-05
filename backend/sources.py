@@ -1,4 +1,4 @@
-"""Job feed adapters: Remotive, Arbeitnow and Jobicy (all keyless).
+"""Job feed adapters: Remotive, Arbeitnow, Jobicy (keyless) and Adzuna (key).
 
 Each adapter returns a list of normalized dicts matching the Job schema.
 Fetches are bounded and identified; a failing source never breaks the others.
@@ -9,7 +9,10 @@ import time
 import urllib.request
 import urllib.error
 from html import unescape
+from pathlib import Path
 
+BASE = Path(__file__).resolve().parent
+ADZUNA_KEY_FILE = BASE / ".adzuna_key"
 USER_AGENT = "NorthboundJobsBoard/1.0 (contact: hello@northbound.example)"
 
 
@@ -39,6 +42,8 @@ def _dept(title: str, desc: str) -> str:
         return "Design"
     if any(w in t for w in ("product manager", "product owner", "head of product", "product lead")):
         return "Product"
+    if any(w in t for w in ("engineer", "developer", "software", "devops", "backend", "frontend", "data ", "platform", "qa ")):
+        return "Engineering"
     return "Engineering"
 
 
@@ -84,7 +89,7 @@ def fetch_remotive() -> list[dict]:
 def fetch_arbeitnow() -> list[dict]:
     data = _get("https://www.arbeitnow.com/api/job-board-api")
     jobs = []
-    for j in data.get("data", [])[:100]:
+    for j in data.get("data", []):
         desc = _strip_html(j.get("description", ""))
         types = j.get("job_types") or []
         raw = types[0] if types else ""
@@ -131,6 +136,40 @@ def fetch_jobicy() -> list[dict]:
     return jobs
 
 
+def fetch_adzuna() -> list[dict]:
+    key = ""
+    if ADZUNA_KEY_FILE.exists():
+        key = ADZUNA_KEY_FILE.read_text(encoding="utf-8").strip()
+    if not key:
+        return []
+    data = _get(
+        "https://api.adzuna.com/v1/api/jobs/gb/search/1"
+        f"?app_id=northbound&app_key={key}&results_per_page=50&what=software"
+    )
+    jobs = []
+    for j in data.get("results", []):
+        desc = _strip_html(j.get("description", ""))
+        sal = j.get("salary_is_predicted")
+        sal_min, sal_max = j.get("salary_min"), j.get("salary_max")
+        sal_text = "Not listed"
+        if sal_min:
+            sal_text = f"£{int(sal_min):,}" + (f" to £{int(sal_max):,}" if sal_max else "")
+        jobs.append({
+            "title": j.get("title", "").strip(),
+            "co": (j.get("company", {}) or {}).get("display_name", "").strip(),
+            "place": (j.get("location", {}) or {}).get("display_name", "").strip() or "UK",
+            "work": "On-site",
+            "type": "Full-time",
+            "dept": _dept(j.get("title", ""), desc),
+            "sal": sal_text,
+            "desc": desc,
+            "tags": [j.get("category", "")][:1] if j.get("category") else [],
+            "url": j.get("redirect_url", ""),
+            "ext_id": str(j.get("id", j.get("redirect_url", ""))),
+        })
+    return jobs
+
+
 SOURCES = {
     "remotive": fetch_remotive,
     "arbeitnow": fetch_arbeitnow,
@@ -158,6 +197,6 @@ def refresh_all() -> dict:
             live.append(ext)
             if db.upsert(name, ext, job):
                 new += 1
-        db.expire_missing(name, live)
-        report[name] = {"ok": True, "new": new, "seen": len(live)}
+        removed = db.expire_missing(name, live)
+        report[name] = {"ok": True, "new": new, "seen": len(live), "removed": removed}
     return report
