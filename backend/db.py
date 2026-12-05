@@ -135,22 +135,90 @@ def upsert(source: str, ext_id: str, job: dict) -> bool:
 
 
 GRACE_DAYS = 7
+URL_CHECK_CAP = 250  # per source per refresh, so a refresh stays quick
+
+
+# A page can answer 200 while saying the posting is gone.
+GONE_MARKERS = (
+    "this job posting has been removed",
+    "this job is no longer available",
+    "job no longer available",
+    "this job has expired",
+    "job posting expired",
+    "position has been filled",
+    "no longer accepting applications",
+    "job not found",
+)
+
+
+def _url_state(url: str):
+    """Check the listing's own page.
+    'gone'    the site says so: 404/410, or a 200 page carrying a removed notice
+    'alive'   a real posting page
+    'unknown' rate limited, blocked or unreachable: never removes the listing
+    """
+    if not url:
+        return "unknown"
+    import urllib.error
+    import urllib.request
+
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(
+                url, method=method,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; Northbound/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if r.status >= 400:
+                    return "unknown"
+                if method == "HEAD":
+                    return "alive"
+                body = r.read(60000).decode("utf-8", "replace").lower()
+                return "gone" if any(m in body for m in GONE_MARKERS) else "alive"
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return "gone"
+            if e.code in (403, 405, 429):
+                continue
+            return "unknown"
+        except Exception:
+            continue
+    return "unknown"
 
 
 def expire_missing(source: str, live_ids: list[str]):
-    """Mark a source's listings inactive only once they have been off its
-    feed for GRACE_DAYS; fresh listings that merely fell off the page stay."""
+    """A listing is removed only when it has been off its feed for GRACE_DAYS
+    AND its own page confirms it is gone (404/410). Unverifiable ones stay."""
     if not live_ids:
-        return
+        return 0
     con = _connect()
     marks = ",".join("%s" for _ in live_ids)
     cutoff = int(time.time()) - GRACE_DAYS * 86400
-    con.execute(
-        f"UPDATE jobs SET active=FALSE WHERE source=%s AND last_seen < %s AND ext_id NOT IN ({marks})",
+    candidates = con.execute(
+        f"SELECT id, url FROM jobs WHERE source=%s AND active=TRUE"
+        f" AND last_seen < %s AND ext_id NOT IN ({marks}) LIMIT {URL_CHECK_CAP}",
         [source, cutoff, *live_ids],
-    )
-    con.commit()
+    ).fetchall()
     con.close()
+
+    if not candidates:
+        return 0
+
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        states = list(ex.map(lambda r: _url_state(r["url"]), candidates))
+
+    expired = 0
+    for row, state in zip(candidates, states):
+        if state != "gone":
+            continue
+        c = _connect()
+        c.execute("UPDATE jobs SET active=FALSE WHERE id=%s", (row["id"],))
+        c.commit()
+        c.close()
+        expired += 1
+    return expired
 
 
 def query(q: str, job_type: str, work: str, dept: str, country: str = "", level: str = "",
@@ -273,6 +341,7 @@ def backfill_derived():
     con = _connect()
     rows = con.execute(
         "SELECT id, title, place, work, \"desc\" FROM jobs"
+        " WHERE country='' OR level=''"
     ).fetchall()
     for r in rows:
         con.execute(
