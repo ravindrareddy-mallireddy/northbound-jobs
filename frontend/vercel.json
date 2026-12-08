@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://buddy-yoga-glen-sullivan.trycloudflare.com/api/$1"
+      "destination": "https://amongst-viewing-stephanie-shoes.trycloudflare.com/api/$1"
     }
   ]
 }
